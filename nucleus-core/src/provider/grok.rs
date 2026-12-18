@@ -498,6 +498,8 @@ impl Provider for GrokProvider {
             content: String::new(),
             done: true,
             message: Message::assistant(None, ""),
+            reasoning: None,
+            usage: None,
         });
 
         Ok(())
@@ -593,6 +595,8 @@ fn parse_stream_event(model: &str, event: &Value) -> Option<ChatResponse> {
                 content: delta.to_string(),
                 done: false,
                 message: Message::assistant(None, delta),
+                reasoning: None,
+                usage: None,
             })
         }
         "response.completed" | "response.done" | "response.incomplete" => Some(ChatResponse {
@@ -600,6 +604,8 @@ fn parse_stream_event(model: &str, event: &Value) -> Option<ChatResponse> {
             content: String::new(),
             done: true,
             message: Message::assistant(None, ""),
+            reasoning: None,
+            usage: None,
         }),
         // Fallback: some gateways still emit chat.completion.chunk shapes
         _ => {
@@ -615,6 +621,8 @@ fn parse_stream_event(model: &str, event: &Value) -> Option<ChatResponse> {
                     content: content.to_string(),
                     done: false,
                     message: Message::assistant(None, content),
+                    reasoning: None,
+                    usage: None,
                 });
             }
 
@@ -625,6 +633,8 @@ fn parse_stream_event(model: &str, event: &Value) -> Option<ChatResponse> {
                     content: text.clone(),
                     done: true,
                     message: Message::assistant(None, text),
+                    reasoning: None,
+                    usage: None,
                 });
             }
 

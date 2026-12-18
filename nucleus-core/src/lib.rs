@@ -24,7 +24,7 @@ pub mod rag;
 pub mod server;
 
 // Public exports
-pub use chat::{ChatManager, ChatManagerBuilder, CommandEffect};
+pub use chat::{ChatManager, ChatManagerBuilder, CommandEffect, StreamEvent};
 pub use config::{
     Config, DeviceMap, IndexerConfig, KvCache, KvCacheType, LlmConfig, LocalConfig,
 };
@@ -35,5 +35,5 @@ pub use server::Server;
 // Provider exports
 pub use provider::{
     grok_login, grok_logout, ChatRequest, ChatResponse, GrokProvider, Message, Provider,
-    ProviderError, Tool, ToolCall, ToolCallFunction, ToolFunction,
+    ProviderError, Tool, ToolCall, ToolCallFunction, ToolFunction, Usage,
 };

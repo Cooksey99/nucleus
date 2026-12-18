@@ -190,6 +190,19 @@ fn prepare_gguf(builder: GgufModelBuilder, llm: &LlmConfig) -> Result<GgufModelB
     Ok(builder)
 }
 
+fn to_usage(usage: &mistralrs::Usage) -> Usage {
+    Usage {
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cached_prompt_tokens: usage
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cached_tokens),
+        prompt_seconds: usage.total_prompt_time_sec,
+        completion_seconds: usage.total_completion_time_sec,
+    }
+}
+
 #[async_trait]
 impl Provider for MistralRsProvider {
     async fn chat<'a>(
@@ -348,6 +361,7 @@ impl Provider for MistralRsProvider {
 
         let mut accumulated_content = String::new();
         let mut final_tool_calls = None;
+        let mut final_usage = None;
         let mut message_role = String::from("assistant"); // Default, will be updated from stream
 
         // The first chunk waits for the whole prompt to be read, so it gets
@@ -382,18 +396,24 @@ impl Provider for MistralRsProvider {
             };
             match chunk {
                 Response::Chunk(resp) => {
+                    if let Some(usage) = &resp.usage {
+                        final_usage = Some(to_usage(usage));
+                    }
                     if let Some(choice) = resp.choices.first() {
-                        // Capture role from stream
                         message_role = choice.delta.role.clone();
 
-                        // Stream content incrementally
-                        if let Some(content) = &choice.delta.content {
-                            accumulated_content.push_str(content);
+                        let content = choice.delta.content.clone().unwrap_or_default();
+                        let reasoning = choice
+                            .delta
+                            .reasoning_content
+                            .clone()
+                            .filter(|text| !text.is_empty());
+                        accumulated_content.push_str(&content);
 
-                            // Send incremental update to callback
+                        if !content.is_empty() || reasoning.is_some() {
                             callback(ChatResponse {
                                 model: self.model_name.clone(),
-                                content: content.clone(),
+                                content,
                                 done: false,
                                 message: Message {
                                     role: message_role.clone(),
@@ -402,6 +422,8 @@ impl Provider for MistralRsProvider {
                                     images: None,
                                     tool_calls: None,
                                 },
+                                reasoning,
+                                usage: None,
                             });
                         }
 
@@ -421,14 +443,14 @@ impl Provider for MistralRsProvider {
                         }
                     }
                 }
-                Response::Done(_) => {
+                Response::Done(resp) => {
+                    final_usage.get_or_insert_with(|| to_usage(&resp.usage));
                     break;
                 }
                 _ => {}
             }
         }
 
-        // Send final done=true message with captured role
         callback(ChatResponse {
             model: self.model_name.clone(),
             content: accumulated_content.clone(),
@@ -440,6 +462,8 @@ impl Provider for MistralRsProvider {
                 images: None,
                 tool_calls: final_tool_calls,
             },
+            reasoning: None,
+            usage: final_usage,
         });
 
         Ok(())

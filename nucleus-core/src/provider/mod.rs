@@ -15,7 +15,7 @@ pub mod coreml;
 // Re-export common types
 pub use types::{
     ChatRequest, ChatResponse, EmbedRequest, EmbedResponse, Message, Provider, ProviderError,
-    ProviderType, Result, StructuredOutput, Tool, ToolCall, ToolCallFunction, ToolFunction,
+    ProviderType, Result, StructuredOutput, Tool, ToolCall, ToolCallFunction, ToolFunction, Usage,
 };
 
 // Re-export provider implementations

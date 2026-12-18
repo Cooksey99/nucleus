@@ -141,6 +141,8 @@ impl Provider for OllamaProvider {
                                     .collect()
                             }),
                         },
+                        reasoning: None,
+                        usage: None,
                     });
                 }
             }
