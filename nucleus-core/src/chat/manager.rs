@@ -563,16 +563,22 @@ impl ChatManager {
                     let tool_name = &tool_call.function.name;
                     info!(tool_name = %tool_name, "Executing tool");
 
-                    let result = self
+                    let content = match self
                         .registry
                         .execute(tool_name, tool_call.function.arguments.clone())
                         .await
-                        .with_context(|| format!("Failed to execute tool: {tool_name}"))?;
+                    {
+                        Ok(result) => result.content,
+                        Err(err) => {
+                            tracing::warn!(tool_name = %tool_name, error = %err, "Tool execution failed");
+                            format!("Error executing tool `{tool_name}`: {err}")
+                        }
+                    };
 
                     messages.push(Message {
                         role: "tool".to_string(),
                         context: Some(context.clone()),
-                        content: result.content,
+                        content,
                         images: None,
                         tool_calls: None,
                     });

@@ -295,25 +295,10 @@ impl Provider for MistralRsProvider {
                     );
                     debug!(parameters = ?schema, "Plugin parameter schema");
 
-                    // Extract properties from JSON Schema format
-                    // Input: {"type": "object", "properties": {"path": {...}}, "required": [...]}
-                    // Output: HashMap<String, Value> of just the properties
-                    let parameters = if let Some(props) = schema.get("properties") {
-                        if let Some(obj) = props.as_object() {
-                            let extracted = obj.clone().into_iter().collect();
-                            debug!(
-                                properties = ?obj.keys().collect::<Vec<_>>(),
-                                "Extracted tool properties"
-                            );
-                            Some(extracted)
-                        } else {
-                            warn!("Plugin properties field is not an object");
-                            None
-                        }
-                    } else {
-                        debug!("No properties field in schema, using as-is");
-                        serde_json::from_value(schema).ok()
-                    };
+                    // mistral.rs expects the full JSON Schema object
+                    // (`{"type": "object", "properties": {...}, "required": [...]}`),
+                    // not just the inner `properties` map.
+                    let parameters = serde_json::from_value(schema).ok();
 
                     MistralTool {
                         tp: ToolType::Function,
