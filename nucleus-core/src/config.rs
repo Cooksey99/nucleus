@@ -12,6 +12,9 @@ pub enum ConfigError {
 
     #[error("Failed to parse config: {0}")]
     Parse(#[from] serde_yaml::Error),
+
+    #[error("Invalid config: {0}")]
+    Invalid(String),
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
@@ -62,8 +65,11 @@ pub struct LlmConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
     pub model: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default = "default_temperature")]
     pub temperature: f64,
+    #[serde(default = "default_context_length")]
     pub context_length: usize,
     /// CoreML-specific: input feature name
     #[serde(default = "default_input_name")]
@@ -74,10 +80,178 @@ pub struct LlmConfig {
     // API key for bearer token for hosted providers
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Settings for models that run in-process. Hosted providers ignore them.
+    #[serde(default)]
+    pub local: LocalConfig,
 }
 
 fn default_provider() -> String {
     "mistralrs".to_string()
+}
+
+fn default_temperature() -> f64 {
+    0.6
+}
+
+fn default_context_length() -> usize {
+    32768
+}
+
+/// Settings applied when an in-process (mistral.rs) model loads and answers.
+///
+/// Every field has a default, so `local:` can be omitted or partial.
+/// Unknown keys are rejected so a typo fails at load instead of being ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    /// KV cache capacity. `None` reserves `context_length` tokens.
+    pub kv_cache: Option<KvCache>,
+    /// Precision of the KV cache. `f8` halves its memory per token.
+    pub kv_cache_type: KvCacheType,
+    /// Sequences the engine runs at once. Each one shares the KV cache.
+    pub max_sequences: usize,
+    /// Where layers are placed.
+    pub device_map: DeviceMap,
+    /// Let reasoning models think before answering.
+    pub thinking: bool,
+    /// Seconds to wait for the first chunk, which includes reading the prompt.
+    pub first_token_timeout_secs: u64,
+    /// Seconds to wait between later chunks before treating generation as stalled.
+    pub chunk_timeout_secs: u64,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            kv_cache: None,
+            kv_cache_type: KvCacheType::Auto,
+            max_sequences: 1,
+            device_map: DeviceMap::Single,
+            thinking: false,
+            first_token_timeout_secs: 90,
+            chunk_timeout_secs: 30,
+        }
+    }
+}
+
+impl LocalConfig {
+    fn validate(&self) -> Result<()> {
+        if self.max_sequences == 0 {
+            return Err(ConfigError::Invalid(
+                "llm.local.max_sequences must be at least 1".to_string(),
+            ));
+        }
+        if self.first_token_timeout_secs == 0 || self.chunk_timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "llm.local timeouts must be at least 1 second".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// KV cache capacity, written as `auto`, `65536tokens`, `8GiB` or `80%`.
+///
+/// `auto` uses what the device can spare. A percentage is a share of device memory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KvCache {
+    Auto,
+    Tokens(usize),
+    Bytes(usize),
+    Percent(f32),
+}
+
+impl std::str::FromStr for KvCache {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || {
+            ConfigError::Invalid(format!(
+                "kv_cache '{value}' must be auto, a token count (65536tokens), a size (8GiB) or a percentage (80%)"
+            ))
+        };
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let split = trimmed
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(trimmed.len());
+        let (number, unit) = trimmed.split_at(split);
+        let unit = unit.trim().to_ascii_lowercase();
+        if unit == "%" {
+            let percent: f32 = number.parse().map_err(|_| invalid())?;
+            if !(percent > 0.0 && percent <= 100.0) {
+                return Err(invalid());
+            }
+            return Ok(Self::Percent(percent));
+        }
+        let amount: usize = number.parse().map_err(|_| invalid())?;
+        if amount == 0 {
+            return Err(invalid());
+        }
+        let multiplier: usize = match unit.as_str() {
+            "token" | "tokens" => return Ok(Self::Tokens(amount)),
+            "b" => 1,
+            "kib" => 1 << 10,
+            "mib" => 1 << 20,
+            "gib" => 1 << 30,
+            "kb" => 1_000,
+            "mb" => 1_000_000,
+            "gb" => 1_000_000_000,
+            _ => return Err(invalid()),
+        };
+        amount
+            .checked_mul(multiplier)
+            .map(Self::Bytes)
+            .ok_or_else(invalid)
+    }
+}
+
+impl std::fmt::Display for KvCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Tokens(tokens) => write!(f, "{tokens}tokens"),
+            Self::Bytes(bytes) => write!(f, "{bytes}B"),
+            Self::Percent(percent) => write!(f, "{percent}%"),
+        }
+    }
+}
+
+impl Serialize for KvCache {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for KvCache {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Precision of the KV cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvCacheType {
+    /// Same precision as the model's activations.
+    #[default]
+    Auto,
+    /// 8-bit floating point. Needs a Metal or CUDA build.
+    F8,
+}
+
+/// Where model layers are placed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceMap {
+    /// Every layer on the primary device.
+    #[default]
+    Single,
+    /// Let the engine split layers across devices and CPU.
+    Auto,
 }
 
 fn default_input_name() -> String {
@@ -243,11 +417,12 @@ impl Default for LlmConfig {
             provider: default_provider(),
             model: "MaziyarPanahi/Qwen3-0.6B-GGUF:Qwen3-0.6B.Q4_K_M.gguf".to_string(),
             base_url: "http://localhost:11434".to_string(),
-            temperature: 0.6,
-            context_length: 32768,
+            temperature: default_temperature(),
+            context_length: default_context_length(),
             coreml_input_name: default_input_name(),
             coreml_output_name: default_output_name(),
             api_key: None,
+            local: LocalConfig::default(),
         }
     }
 }
@@ -274,8 +449,19 @@ impl Config {
         let mut config: Config = serde_yaml::from_str(&contents)?;
 
         config.permission = Permission::default();
+        config.validate()?;
 
         Ok(config)
+    }
+
+    /// Check values that parse but cannot run.
+    pub fn validate(&self) -> Result<()> {
+        if self.llm.context_length == 0 {
+            return Err(ConfigError::Invalid(
+                "llm.context_length must be at least 1".to_string(),
+            ));
+        }
+        self.llm.local.validate()
     }
 
     /// Load configuration from `config.yaml` if it exists, otherwise use defaults.
@@ -413,5 +599,62 @@ mod tests {
             config.rag.as_ref().unwrap().indexer.chunk_overlap,
             custom_rag.indexer.chunk_overlap
         );
+    }
+
+    #[test]
+    fn llm_config_without_local_keeps_current_behavior() {
+        let llm: LlmConfig = serde_yaml::from_str("model: repo:file.gguf").unwrap();
+        assert_eq!(llm.local, LocalConfig::default());
+        assert_eq!(llm.context_length, 32768);
+        assert_eq!(llm.local.kv_cache, None);
+        assert_eq!(llm.local.device_map, DeviceMap::Single);
+        assert!(!llm.local.thinking);
+    }
+
+    #[test]
+    fn local_config_reads_every_field() {
+        let llm: LlmConfig = serde_yaml::from_str(
+            "model: repo:file.gguf\n\
+             local:\n  kv_cache: 131072tokens\n  kv_cache_type: f8\n  max_sequences: 2\n  \
+             device_map: auto\n  thinking: true\n  first_token_timeout_secs: 600\n  chunk_timeout_secs: 45\n",
+        )
+        .unwrap();
+        assert_eq!(llm.local.kv_cache, Some(KvCache::Tokens(131072)));
+        assert_eq!(llm.local.kv_cache_type, KvCacheType::F8);
+        assert_eq!(llm.local.max_sequences, 2);
+        assert_eq!(llm.local.device_map, DeviceMap::Auto);
+        assert!(llm.local.thinking);
+        assert_eq!(llm.local.first_token_timeout_secs, 600);
+        assert_eq!(llm.local.chunk_timeout_secs, 45);
+    }
+
+    #[test]
+    fn local_config_rejects_unknown_keys() {
+        let err = serde_yaml::from_str::<LlmConfig>("model: m\nlocal:\n  kv_cahce: auto\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("kv_cahce"), "{err}");
+    }
+
+    #[test]
+    fn kv_cache_parses_every_unit() {
+        assert_eq!("auto".parse::<KvCache>().unwrap(), KvCache::Auto);
+        assert_eq!("65536tokens".parse::<KvCache>().unwrap(), KvCache::Tokens(65536));
+        assert_eq!("8GiB".parse::<KvCache>().unwrap(), KvCache::Bytes(8 << 30));
+        assert_eq!("512 MiB".parse::<KvCache>().unwrap(), KvCache::Bytes(512 << 20));
+        assert_eq!("80%".parse::<KvCache>().unwrap(), KvCache::Percent(80.0));
+        for bad in ["", "0tokens", "8", "8XB", "150%", "-1GiB", "tokens"] {
+            assert!(bad.parse::<KvCache>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_values_that_cannot_run() {
+        let mut config = Config::default();
+        config.llm.local.max_sequences = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.llm.local.chunk_timeout_secs = 0;
+        assert!(config.validate().is_err());
     }
 }

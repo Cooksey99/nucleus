@@ -25,7 +25,9 @@ pub mod server;
 
 // Public exports
 pub use chat::{ChatManager, ChatManagerBuilder, CommandEffect};
-pub use config::{Config, IndexerConfig};
+pub use config::{
+    Config, DeviceMap, IndexerConfig, KvCache, KvCacheType, LlmConfig, LocalConfig,
+};
 pub use detection::{check_ollama_silent, detect_ollama, DetectionError, OllamaInfo};
 pub use rag::RagEngine;
 pub use server::Server;
