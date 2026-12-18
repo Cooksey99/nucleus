@@ -34,6 +34,7 @@ pub use server::Server;
 
 // Provider exports
 pub use provider::{
-    grok_login, grok_logout, ChatRequest, ChatResponse, GrokProvider, Message, Provider,
-    ProviderError, Tool, ToolCall, ToolCallFunction, ToolFunction, Usage,
+    grok_logged_in, grok_login, grok_logout, grok_session_status, ChatRequest, ChatResponse,
+    GrokProvider, GrokSessionStatus, Message, Provider, ProviderError, Tool, ToolCall,
+    ToolCallFunction, ToolFunction, Usage,
 };

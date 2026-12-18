@@ -149,7 +149,7 @@ fn load() -> Result<Tokens> {
     let path = auth_file()?;
     let raw = fs::read_to_string(&path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            ProviderError::Other("not logged in; run `nucleus login`".into())
+            ProviderError::Auth("not signed in to Grok".into())
         } else {
             ProviderError::Other(e.to_string())
         }
@@ -232,6 +232,47 @@ pub fn logout() -> Result<()> {
     }
 }
 
+/// True when either `XAI_API_KEY` is set or saved OAuth tokens exist.
+/// Does not check that the tokens still work; see [`session_status`].
+pub fn is_logged_in() -> bool {
+    api_key_from_env().is_some() || load().is_ok()
+}
+
+fn api_key_from_env() -> Option<String> {
+    std::env::var("XAI_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+}
+
+/// Whether Grok requests will authenticate right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// `XAI_API_KEY` is set.
+    ApiKey,
+    /// OAuth tokens are valid, or were just refreshed.
+    SignedIn,
+    /// Tokens exist but xAI rejected the refresh. Sign in again.
+    Expired,
+    SignedOut,
+    /// Could not reach xAI to check. The message says why.
+    Unverified(String),
+}
+
+/// Checks the saved session, refreshing the access token if it is due.
+pub async fn session_status() -> SessionStatus {
+    if api_key_from_env().is_some() {
+        return SessionStatus::ApiKey;
+    }
+    if load().is_err() {
+        return SessionStatus::SignedOut;
+    }
+    match access_token().await {
+        Ok(_) => SessionStatus::SignedIn,
+        Err(ProviderError::Auth(_)) => SessionStatus::Expired,
+        Err(err) => SessionStatus::Unverified(err.to_string()),
+    }
+}
+
 /// Access token for API calls (refreshes when near expiry).
 pub async fn access_token() -> Result<String> {
     let t = load()?;
@@ -248,9 +289,18 @@ pub async fn access_token() -> Result<String> {
             ("refresh_token", t.refresh_token.as_str()),
         ])
         .send()
-        .await?
-        .error_for_status()
-        .map_err(|_| ProviderError::Other("refresh failed; run `nucleus login`".into()))?;
+        .await?;
+    let status = resp.status();
+    if status.is_client_error() {
+        return Err(ProviderError::Auth(format!(
+            "Grok sign-in expired (token refresh returned {status}); sign in again"
+        )));
+    }
+    if !status.is_success() {
+        return Err(ProviderError::Api(format!(
+            "Grok token refresh failed ({status})"
+        )));
+    }
 
     let body: TokenResp = resp.json().await?;
     let access = body
@@ -452,6 +502,12 @@ impl Provider for GrokProvider {
         if !response.status().is_success() {
             let status = response.status();
             let err = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(ProviderError::Auth(format!(
+                    "Grok rejected the sign-in ({status}); sign in again. {err}"
+                )));
+            }
             return Err(ProviderError::Api(format!("Grok chat failed ({status}): {err}")));
         }
 
