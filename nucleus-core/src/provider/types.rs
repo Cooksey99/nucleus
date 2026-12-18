@@ -42,6 +42,10 @@ pub enum ProviderError {
     #[error("Invalid parameter: {0}")]
     InvalidParam(String),
 
+    /// Credentials are missing, expired or rejected. Signing in again fixes it.
+    #[error("Authentication required: {0}")]
+    Auth(String),
+
     #[error("Provider error: {0}")]
     Other(String),
 }
