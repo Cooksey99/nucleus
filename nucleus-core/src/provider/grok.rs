@@ -1,7 +1,7 @@
 //! Grok / xAI provider — OAuth/API key auth + Responses API chat.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ use tracing::info;
 use crate::models::EmbeddingModel;
 use crate::Config;
 
-use super::types::{ChatRequest, ChatResponse, Message, Provider, ProviderError, Result};
+use super::types::{ChatRequest, ChatResponse, Message, Provider, ProviderError, Result, Usage};
 
 const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const DEVICE_URL: &str = "https://auth.x.ai/oauth2/device/code";
@@ -396,20 +396,7 @@ impl GrokProvider {
             if let Some(err) = stream_error(&event) {
                 return Err(ProviderError::Api(err));
             }
-            if let Some(note) = reasoning_delta(&event) {
-                if !*announced {
-                    info!("Grok is reasoning");
-                    *announced = true;
-                }
-                eprint!("{note}");
-                let _ = std::io::stderr().flush();
-                continue;
-            }
             if let Some(chunk) = parse_stream_event(model, &event) {
-                if *announced {
-                    eprintln!();
-                    *announced = false;
-                }
                 callback(chunk);
                 continue;
             }
@@ -539,9 +526,6 @@ impl Provider for GrokProvider {
         if !buffer.trim().is_empty() {
             saw_event |= self.handle_frame(&model, &buffer, &mut callback, &mut announced)?;
         }
-        if announced {
-            eprintln!();
-        }
         if !saw_event {
             return Err(ProviderError::Api(
                 "Grok stream closed before the first event".into(),
@@ -587,7 +571,9 @@ fn event_type(event: &Value) -> &str {
 
 fn reasoning_delta(event: &Value) -> Option<&str> {
     match event_type(event) {
-        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => event
+        "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning.delta" => event
             .get("delta")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty()),
@@ -655,14 +641,34 @@ fn parse_stream_event(model: &str, event: &Value) -> Option<ChatResponse> {
                 usage: None,
             })
         }
-        "response.completed" | "response.done" | "response.incomplete" => Some(ChatResponse {
-            model: model.to_string(),
-            content: String::new(),
-            done: true,
-            message: Message::assistant(None, ""),
-            reasoning: None,
-            usage: None,
-        }),
+        // Reasoning deltas from Responses API
+        "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning.delta" => {
+            let delta = reasoning_delta(event)?;
+            Some(ChatResponse {
+                model: model.to_string(),
+                content: String::new(),
+                done: false,
+                message: Message::assistant(None, ""),
+                reasoning: Some(delta.to_string()),
+                usage: None,
+            })
+        }
+        "response.completed" | "response.done" | "response.incomplete" => {
+            let usage = event
+                .pointer("/response/usage")
+                .or_else(|| event.get("usage"))
+                .and_then(parse_usage);
+            Some(ChatResponse {
+                model: model.to_string(),
+                content: String::new(),
+                done: true,
+                message: Message::assistant(None, ""),
+                reasoning: None,
+                usage,
+            })
+        }
         // Fallback: some gateways still emit chat.completion.chunk shapes
         _ => {
             if let Some(content) = event
@@ -697,6 +703,29 @@ fn parse_stream_event(model: &str, event: &Value) -> Option<ChatResponse> {
             None
         }
     }
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let prompt_tokens = value
+        .get("input_tokens")
+        .or_else(|| value.get("prompt_tokens"))
+        .and_then(|v| v.as_u64())? as usize;
+    let completion_tokens = value
+        .get("output_tokens")
+        .or_else(|| value.get("completion_tokens"))
+        .and_then(|v| v.as_u64())? as usize;
+    let cached_prompt_tokens = value
+        .pointer("/input_tokens_details/cached_tokens")
+        .or_else(|| value.pointer("/prompt_tokens_details/cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    Some(Usage {
+        prompt_tokens,
+        completion_tokens,
+        cached_prompt_tokens,
+        prompt_seconds: 0.0,
+        completion_seconds: 0.0,
+    })
 }
 
 fn extract_output_text(value: &Value) -> Option<String> {
@@ -774,7 +803,8 @@ mod tests {
             "type": "response.reasoning_summary_text.delta",
             "delta": "thinking"
         });
-        assert!(parse_stream_event("grok-4.6", &event).is_none());
-        assert_eq!(reasoning_delta(&event), Some("thinking"));
+        let chunk = parse_stream_event("grok-4.6", &event).unwrap();
+        assert!(chunk.content.is_empty());
+        assert_eq!(chunk.reasoning.as_deref(), Some("thinking"));
     }
 }
