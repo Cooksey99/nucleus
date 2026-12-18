@@ -562,6 +562,8 @@ impl Provider for CoreMLProvider {
                     content: String::new(),
                     done: true,
                     message: Message::assistant(None, ""),
+                    reasoning: None,
+                    usage: None,
                 });
                 break;
             }
@@ -581,6 +583,8 @@ impl Provider for CoreMLProvider {
                 content: token_str.clone(),
                 done: false,
                 message: Message::assistant(None, token_str),
+                reasoning: None,
+                usage: None,
             });
 
             self.predict_stateful(&input_ids, &mut logits)?;

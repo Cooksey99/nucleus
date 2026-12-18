@@ -31,7 +31,7 @@ use crate::config::Config;
 use crate::models::EmbeddingModel;
 use crate::provider::{
     create_provider, ChatRequest, ChatResponse, Message, Provider, ProviderType, StructuredOutput,
-    Tool, ToolCall, ToolFunction,
+    Tool, ToolCall, ToolFunction, Usage,
 };
 use crate::rag::RagEngine;
 use anyhow::{Context, Result};
@@ -41,6 +41,17 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, info};
+
+/// One piece of a streamed reply, from [`ChatManager::query_stream_events`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamEvent<'a> {
+    /// Answer text.
+    Text(&'a str),
+    /// Reasoning text, for models that think before answering.
+    Thinking(&'a str),
+    /// Token counts and timings for one model request.
+    Usage(&'a Usage),
+}
 
 /// Manages multi-turn conversations with tool-augmented LLM capabilities.
 ///
@@ -404,12 +415,30 @@ impl ChatManager {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn query_stream<F>(&self, user_message: &str, on_chunk: F) -> Result<String>
+    pub async fn query_stream<F>(&self, user_message: &str, mut on_chunk: F) -> Result<String>
     where
         F: FnMut(&str) + Send,
     {
+        self.query_stream_events(user_message, |event: StreamEvent<'_>| {
+            if let StreamEvent::Text(text) = event {
+                on_chunk(text);
+            }
+        })
+        .await
+    }
+
+    /// Like [`query_stream`](Self::query_stream), but also reports reasoning and usage.
+    ///
+    /// Events arrive in generation order: [`StreamEvent::Thinking`] before the
+    /// answer for models that reason, [`StreamEvent::Text`] for the answer, and
+    /// [`StreamEvent::Usage`] when each model request finishes. A turn that calls
+    /// tools makes more than one request, so it can report usage more than once.
+    pub async fn query_stream_events<F>(&self, user_message: &str, on_event: F) -> Result<String>
+    where
+        F: FnMut(StreamEvent<'_>) + Send,
+    {
         let mut history = self.history.lock().await;
-        self.run_turn(&mut history, user_message, on_chunk).await
+        self.run_turn(&mut history, user_message, on_event).await
     }
 
     /// Run one turn against a supplied history without reading or writing stored history.
@@ -425,13 +454,18 @@ impl ChatManager {
         &self,
         messages: &[Message],
         user_message: &str,
-        on_chunk: F,
+        mut on_chunk: F,
     ) -> Result<String>
     where
         F: FnMut(&str) + Send,
     {
         let mut messages = messages.to_vec();
-        self.run_turn(&mut messages, user_message, on_chunk).await
+        self.run_turn(&mut messages, user_message, |event: StreamEvent<'_>| {
+            if let StreamEvent::Text(text) = event {
+                on_chunk(text);
+            }
+        })
+        .await
     }
 
     /// Converts registered plugins into tool definitions.
@@ -466,14 +500,14 @@ impl ChatManager {
         &self,
         messages: &mut Vec<Message>,
         user_message: &str,
-        mut on_chunk: F,
+        mut on_event: F,
     ) -> Result<String>
     where
-        F: FnMut(&str) + Send,
+        F: FnMut(StreamEvent<'_>) + Send,
     {
         let checkpoint = messages.len();
         match self
-            .run_turn_inner(messages, user_message, &mut on_chunk)
+            .run_turn_inner(messages, user_message, &mut on_event)
             .await
         {
             Ok(content) => Ok(content),
@@ -488,10 +522,10 @@ impl ChatManager {
         &self,
         messages: &mut Vec<Message>,
         user_message: &str,
-        mut on_chunk: F,
+        mut on_event: F,
     ) -> Result<String>
     where
-        F: FnMut(&str) + Send,
+        F: FnMut(StreamEvent<'_>) + Send,
     {
         self.seed_system_prompt(messages);
         let context = self.retrieve_context(user_message).await;
@@ -511,7 +545,7 @@ impl ChatManager {
                 request = request.with_structured_output(structured_output.clone());
             }
 
-            let assistant_message = self.process_response_stream(request, &mut on_chunk).await?;
+            let assistant_message = self.process_response_stream(request, &mut on_event).await?;
 
             if let Some(tool_calls) = assistant_message
                 .tool_calls
@@ -529,16 +563,22 @@ impl ChatManager {
                     let tool_name = &tool_call.function.name;
                     info!(tool_name = %tool_name, "Executing tool");
 
-                    let result = self
+                    let content = match self
                         .registry
                         .execute(tool_name, tool_call.function.arguments.clone())
                         .await
-                        .with_context(|| format!("Failed to execute tool: {tool_name}"))?;
+                    {
+                        Ok(result) => result.content,
+                        Err(err) => {
+                            tracing::warn!(tool_name = %tool_name, error = %err, "Tool execution failed");
+                            format!("Error executing tool `{tool_name}`: {err}")
+                        }
+                    };
 
                     messages.push(Message {
                         role: "tool".to_string(),
                         context: Some(context.clone()),
-                        content: result.content,
+                        content,
                         images: None,
                         tool_calls: None,
                     });
@@ -613,7 +653,7 @@ impl ChatManager {
     /// # Arguments
     ///
     /// * `request` - The chat request to send to the LLM
-    /// * `on_chunk` - Callback for streaming content chunks
+    /// * `on_event` - Callback for streamed text, reasoning and usage
     ///
     /// # Returns
     ///
@@ -621,10 +661,10 @@ impl ChatManager {
     async fn process_response_stream<F>(
         &self,
         request: ChatRequest,
-        mut on_chunk: F,
+        mut on_event: F,
     ) -> Result<Message>
     where
-        F: FnMut(&str) + Send,
+        F: FnMut(StreamEvent<'_>) + Send,
     {
         let mut accumulated_content = String::new();
         let mut final_response: Option<ChatResponse> = None;
@@ -634,9 +674,15 @@ impl ChatManager {
             .chat(
                 request,
                 Box::new(|response| {
+                    if let Some(reasoning) = &response.reasoning {
+                        on_event(StreamEvent::Thinking(reasoning));
+                    }
                     if !response.done && !response.content.is_empty() {
-                        on_chunk(&response.content);
+                        on_event(StreamEvent::Text(&response.content));
                         accumulated_content.push_str(&response.content);
+                    }
+                    if let Some(usage) = &response.usage {
+                        on_event(StreamEvent::Usage(usage));
                     }
 
                     if let Some(ref calls) = response.message.tool_calls {
@@ -879,5 +925,119 @@ impl ChatManagerBuilder {
             structured_output: self.structured_output,
             history: Mutex::new(Vec::new()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Result as ProviderResult;
+
+    /// Replays fixed chunks: reasoning, then answer text, then a final chunk with usage.
+    struct ScriptedProvider;
+
+    const USAGE: Usage = Usage {
+        prompt_tokens: 120,
+        completion_tokens: 30,
+        cached_prompt_tokens: Some(100),
+        prompt_seconds: 0.5,
+        completion_seconds: 1.5,
+    };
+
+    fn chunk(content: &str, reasoning: Option<&str>, usage: Option<Usage>, done: bool) -> ChatResponse {
+        ChatResponse {
+            model: "scripted".to_string(),
+            content: content.to_string(),
+            done,
+            message: Message::assistant(None, content),
+            reasoning: reasoning.map(str::to_string),
+            usage,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ScriptedProvider {
+        async fn chat<'a>(
+            &'a self,
+            _request: ChatRequest,
+            mut callback: Box<dyn FnMut(ChatResponse) + Send + 'a>,
+        ) -> ProviderResult<()> {
+            callback(chunk("", Some("think "), None, false));
+            callback(chunk("", Some("harder"), None, false));
+            callback(chunk("Hello", None, None, false));
+            callback(chunk(" there", None, None, false));
+            callback(chunk("Hello there", None, Some(USAGE), true));
+            Ok(())
+        }
+
+        async fn embed(&self, _text: &str, _model: &EmbeddingModel) -> ProviderResult<Vec<f32>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn manager() -> ChatManager {
+        ChatManager {
+            config: Config::default(),
+            provider: Arc::new(ScriptedProvider),
+            registry: Arc::new(PluginRegistry::new(Permission::READ_ONLY)),
+            rag_engine: None,
+            structured_output: None,
+            history: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Text(String),
+        Thinking(String),
+        Usage(Usage),
+    }
+
+    #[tokio::test]
+    async fn stream_events_report_thinking_text_and_usage_in_order() {
+        let manager = manager();
+        let mut seen = Vec::new();
+        let reply = manager
+            .query_stream_events("hi", |event| {
+                seen.push(match event {
+                    StreamEvent::Text(text) => Seen::Text(text.to_string()),
+                    StreamEvent::Thinking(text) => Seen::Thinking(text.to_string()),
+                    StreamEvent::Usage(usage) => Seen::Usage(*usage),
+                })
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(reply, "Hello there");
+        assert_eq!(
+            seen,
+            vec![
+                Seen::Thinking("think ".into()),
+                Seen::Thinking("harder".into()),
+                Seen::Text("Hello".into()),
+                Seen::Text(" there".into()),
+                Seen::Usage(USAGE),
+            ]
+        );
+        let history = manager.history().await;
+        assert_eq!(history.last().unwrap().content, "Hello there");
+    }
+
+    #[tokio::test]
+    async fn query_stream_still_sees_only_text() {
+        let mut chunks = Vec::new();
+        manager()
+            .query_stream("hi", |text| chunks.push(text.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(chunks, vec!["Hello", " there"]);
+    }
+
+    #[test]
+    fn usage_rates_and_totals() {
+        assert_eq!(USAGE.total_tokens(), 150);
+        assert_eq!(USAGE.prompt_tokens_per_second(), 240.0);
+        assert_eq!(USAGE.completion_tokens_per_second(), 20.0);
+        assert_eq!(Usage::default().completion_tokens_per_second(), 0.0);
     }
 }

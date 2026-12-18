@@ -42,6 +42,10 @@ pub enum ProviderError {
     #[error("Invalid parameter: {0}")]
     InvalidParam(String),
 
+    /// Credentials are missing, expired or rejected. Signing in again fixes it.
+    #[error("Authentication required: {0}")]
+    Auth(String),
+
     #[error("Provider error: {0}")]
     Other(String),
 }
@@ -128,6 +132,51 @@ pub struct ChatResponse {
     pub content: String,
     pub done: bool,
     pub message: Message,
+    /// Reasoning text in this chunk, for models that think before answering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Token counts and timings. Providers that report them set this on the final chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// Token counts and timings for one model request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Tokens the model read, including system prompt, history and this turn.
+    pub prompt_tokens: usize,
+    /// Tokens the model generated, including reasoning.
+    pub completion_tokens: usize,
+    /// Prompt tokens served from the prefix cache instead of being read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<usize>,
+    /// Seconds spent reading the prompt.
+    pub prompt_seconds: f32,
+    /// Seconds spent generating.
+    pub completion_seconds: f32,
+}
+
+impl Usage {
+    /// Tokens held in the KV cache after this request.
+    pub fn total_tokens(&self) -> usize {
+        self.prompt_tokens + self.completion_tokens
+    }
+
+    pub fn prompt_tokens_per_second(&self) -> f32 {
+        rate(self.prompt_tokens, self.prompt_seconds)
+    }
+
+    pub fn completion_tokens_per_second(&self) -> f32 {
+        rate(self.completion_tokens, self.completion_seconds)
+    }
+}
+
+fn rate(tokens: usize, seconds: f32) -> f32 {
+    if seconds > 0.0 {
+        tokens as f32 / seconds
+    } else {
+        0.0
+    }
 }
 
 /// A single message in a chat conversation.

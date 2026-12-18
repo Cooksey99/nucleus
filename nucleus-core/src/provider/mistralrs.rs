@@ -3,14 +3,16 @@
 //! This module provides an in-process LLM provider using mistral.rs.
 //! Supports both local GGUF files and automatic HuggingFace downloads.
 
+use crate::config::{DeviceMap, KvCache, KvCacheType, LlmConfig};
 use crate::models::EmbeddingModel;
 use crate::Config;
 
 use super::types::*;
 use async_trait::async_trait;
 use mistralrs::{
-    EmbeddingModelBuilder, Function, GgufModelBuilder, IsqType, Model, RequestBuilder, Response,
-    TextMessageRole, TextMessages, TextModelBuilder, Tool as MistralTool, ToolChoice, ToolType,
+    DeviceMapMetadata, EmbeddingModelBuilder, Function, GgufModelBuilder, IsqType, MemoryGoal,
+    Model, PagedAttentionConfig, PagedCacheType, RequestBuilder, Response, TextMessageRole,
+    TextMessages, TextModelBuilder, Tool as MistralTool, ToolChoice, ToolType,
 };
 use nucleus_plugin::PluginRegistry;
 use tracing::{debug, info, warn};
@@ -83,7 +85,7 @@ impl MistralRsProvider {
     }
 
     async fn build_model(config: Config, _registry: Arc<PluginRegistry>) -> Result<Model> {
-        let model_name = config.llm.model;
+        let model_name = config.llm.model.clone();
 
         // Expand tilde in path if present
         let expanded_path = if model_name.starts_with('~') {
@@ -112,9 +114,7 @@ impl MistralRsProvider {
                 .to_str()
                 .ok_or_else(|| ProviderError::Other("Invalid UTF-8 in filename".to_string()))?;
 
-            let builder = GgufModelBuilder::new(dir, vec![filename])
-                .with_logging()
-                .with_throughput_logging();
+            let builder = prepare_gguf(GgufModelBuilder::new(dir, vec![filename]), &config.llm)?;
 
             builder.build().await.map_err(|e| {
                 ProviderError::Other(format!(
@@ -131,9 +131,8 @@ impl MistralRsProvider {
                 ));
             }
 
-            let builder = GgufModelBuilder::new(parts[0], vec![parts[1]])
-                .with_logging()
-                .with_throughput_logging();
+            let builder =
+                prepare_gguf(GgufModelBuilder::new(parts[0], vec![parts[1]]), &config.llm)?;
 
             builder.build().await.map_err(|e| {
                 ProviderError::Other(format!(
@@ -160,6 +159,50 @@ impl MistralRsProvider {
     }
 }
 
+/// GGUF load settings from `llm.local`.
+///
+/// `DeviceMap::Single` exists because automatic device mapping sizes the token
+/// embeddings as full BF16 and then refuses Qwen3.8-27B Q4_K_M, even when the
+/// quantized file fits on one Metal device.
+fn prepare_gguf(builder: GgufModelBuilder, llm: &LlmConfig) -> Result<GgufModelBuilder> {
+    let local = &llm.local;
+    let goal = match local.kv_cache.unwrap_or(KvCache::Tokens(llm.context_length)) {
+        KvCache::Auto => MemoryGoal::Auto,
+        KvCache::Tokens(tokens) => MemoryGoal::KvTokens(tokens),
+        KvCache::Bytes(bytes) => MemoryGoal::KvBytes(bytes),
+        KvCache::Percent(percent) => MemoryGoal::Utilization(percent / 100.0),
+    };
+    let cache_type = match local.kv_cache_type {
+        KvCacheType::Auto => PagedCacheType::Auto,
+        KvCacheType::F8 => PagedCacheType::F8E4M3,
+    };
+    let paged = PagedAttentionConfig::new(None, goal, cache_type)
+        .map_err(|e| ProviderError::Other(format!("Invalid llm.local KV cache settings: {e}")))?;
+
+    let mut builder = builder
+        .with_logging()
+        .with_throughput_logging()
+        .with_max_num_seqs(local.max_sequences)
+        .with_paged_attn(paged);
+    if local.device_map == DeviceMap::Single {
+        builder = builder.with_device_mapping(DeviceMapMetadata::dummy());
+    }
+    Ok(builder)
+}
+
+fn to_usage(usage: &mistralrs::Usage) -> Usage {
+    Usage {
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cached_prompt_tokens: usage
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cached_tokens),
+        prompt_seconds: usage.total_prompt_time_sec,
+        completion_seconds: usage.total_completion_time_sec,
+    }
+}
+
 #[async_trait]
 impl Provider for MistralRsProvider {
     async fn chat<'a>(
@@ -167,8 +210,10 @@ impl Provider for MistralRsProvider {
         request: ChatRequest,
         mut callback: Box<dyn FnMut(ChatResponse) + Send + 'a>,
     ) -> Result<()> {
-        // Build messages using TextMessages builder
-        let mut messages = TextMessages::new();
+        // Qwen3.8 defaults to xhigh thinking, which fills the KV cache before
+        // the answer, so `llm.local.thinking` defaults to off.
+        let local = &self.config.llm.local;
+        let mut messages = TextMessages::new().enable_thinking(local.thinking);
 
         for msg in &request.messages {
             let role = match msg.role.as_str() {
@@ -187,7 +232,7 @@ impl Provider for MistralRsProvider {
 
         if let Some(structured_output) = &request.structured_output {
             // Rebuild messages with schema instructions
-            let mut messages_with_schema = TextMessages::new();
+            let mut messages_with_schema = TextMessages::new().enable_thinking(local.thinking);
 
             // Add system message with JSON schema instructions
             let schema_instructions = format!(
@@ -250,25 +295,10 @@ impl Provider for MistralRsProvider {
                     );
                     debug!(parameters = ?schema, "Plugin parameter schema");
 
-                    // Extract properties from JSON Schema format
-                    // Input: {"type": "object", "properties": {"path": {...}}, "required": [...]}
-                    // Output: HashMap<String, Value> of just the properties
-                    let parameters = if let Some(props) = schema.get("properties") {
-                        if let Some(obj) = props.as_object() {
-                            let extracted = obj.clone().into_iter().collect();
-                            debug!(
-                                properties = ?obj.keys().collect::<Vec<_>>(),
-                                "Extracted tool properties"
-                            );
-                            Some(extracted)
-                        } else {
-                            warn!("Plugin properties field is not an object");
-                            None
-                        }
-                    } else {
-                        debug!("No properties field in schema, using as-is");
-                        serde_json::from_value(schema).ok()
-                    };
+                    // mistral.rs expects the full JSON Schema object
+                    // (`{"type": "object", "properties": {...}, "required": [...]}`),
+                    // not just the inner `properties` map.
+                    let parameters = serde_json::from_value(schema).ok();
 
                     MistralTool {
                         tp: ToolType::Function,
@@ -276,6 +306,9 @@ impl Provider for MistralRsProvider {
                             name: plugin.name().to_string(),
                             description: Some(plugin.description().to_string()),
                             parameters,
+                            // v0.9.5 added this. None keeps the previous behavior:
+                            // arguments are not forced through a JSON schema.
+                            strict: None,
                         },
                     }
                 }))
@@ -290,8 +323,12 @@ impl Provider for MistralRsProvider {
                 .set_tool_choice(ToolChoice::Auto);
         }
 
+        // Last write wins. TextMessages already sets this; the builder copy
+        // has to as well, or Qwen3.8 stays in its default xhigh think trace.
+        builder = builder.enable_thinking(local.thinking);
+
         // Stream request
-        let timeout_duration = std::time::Duration::from_secs(60);
+        let timeout_duration = std::time::Duration::from_secs(local.first_token_timeout_secs);
         let mut stream =
             tokio::time::timeout(timeout_duration, self.model.stream_chat_request(builder))
                 .await
@@ -309,41 +346,59 @@ impl Provider for MistralRsProvider {
 
         let mut accumulated_content = String::new();
         let mut final_tool_calls = None;
+        let mut final_usage = None;
         let mut message_role = String::from("assistant"); // Default, will be updated from stream
 
-        // Process stream chunks with timeout per chunk to avoid hangs
-        let chunk_timeout = std::time::Duration::from_secs(30);
+        // The first chunk waits for the whole prompt to be read, so it gets
+        // its own, longer limit. Later chunks use the stall limit.
+        let first_chunk_timeout = std::time::Duration::from_secs(local.first_token_timeout_secs);
+        let chunk_timeout = std::time::Duration::from_secs(local.chunk_timeout_secs);
+        let mut received_chunk = false;
         loop {
             let next_fut = stream.next();
-            let chunk_opt = tokio::time::timeout(chunk_timeout, next_fut)
+            let limit = if received_chunk {
+                chunk_timeout
+            } else {
+                first_chunk_timeout
+            };
+            let chunk_opt = tokio::time::timeout(limit, next_fut)
                 .await
                 .map_err(|_| {
-                    warn!(
-                        "Stream chunk timed out after {} seconds",
-                        chunk_timeout.as_secs()
-                    );
+                    warn!("Stream chunk timed out after {} seconds", limit.as_secs());
+                    let setting = if received_chunk {
+                        "llm.local.chunk_timeout_secs"
+                    } else {
+                        "llm.local.first_token_timeout_secs"
+                    };
                     ProviderError::Other(format!(
-                        "No response chunk received after {} seconds. Generation stalled.",
-                        chunk_timeout.as_secs()
+                        "No response chunk received after {} seconds. Generation stalled. Raise {setting} for long prompts or slow models.",
+                        limit.as_secs()
                     ))
                 })?;
+            received_chunk = true;
             let Some(chunk) = chunk_opt else {
                 break;
             };
             match chunk {
                 Response::Chunk(resp) => {
+                    if let Some(usage) = &resp.usage {
+                        final_usage = Some(to_usage(usage));
+                    }
                     if let Some(choice) = resp.choices.first() {
-                        // Capture role from stream
                         message_role = choice.delta.role.clone();
 
-                        // Stream content incrementally
-                        if let Some(content) = &choice.delta.content {
-                            accumulated_content.push_str(content);
+                        let content = choice.delta.content.clone().unwrap_or_default();
+                        let reasoning = choice
+                            .delta
+                            .reasoning_content
+                            .clone()
+                            .filter(|text| !text.is_empty());
+                        accumulated_content.push_str(&content);
 
-                            // Send incremental update to callback
+                        if !content.is_empty() || reasoning.is_some() {
                             callback(ChatResponse {
                                 model: self.model_name.clone(),
-                                content: content.clone(),
+                                content,
                                 done: false,
                                 message: Message {
                                     role: message_role.clone(),
@@ -352,6 +407,8 @@ impl Provider for MistralRsProvider {
                                     images: None,
                                     tool_calls: None,
                                 },
+                                reasoning,
+                                usage: None,
                             });
                         }
 
@@ -371,14 +428,14 @@ impl Provider for MistralRsProvider {
                         }
                     }
                 }
-                Response::Done(_) => {
+                Response::Done(resp) => {
+                    final_usage.get_or_insert_with(|| to_usage(&resp.usage));
                     break;
                 }
                 _ => {}
             }
         }
 
-        // Send final done=true message with captured role
         callback(ChatResponse {
             model: self.model_name.clone(),
             content: accumulated_content.clone(),
@@ -390,6 +447,8 @@ impl Provider for MistralRsProvider {
                 images: None,
                 tool_calls: final_tool_calls,
             },
+            reasoning: None,
+            usage: final_usage,
         });
 
         Ok(())

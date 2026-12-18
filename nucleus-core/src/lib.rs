@@ -24,14 +24,17 @@ pub mod rag;
 pub mod server;
 
 // Public exports
-pub use chat::{ChatManager, ChatManagerBuilder, CommandEffect};
-pub use config::{Config, IndexerConfig};
+pub use chat::{ChatManager, ChatManagerBuilder, CommandEffect, StreamEvent};
+pub use config::{
+    Config, DeviceMap, IndexerConfig, KvCache, KvCacheType, LlmConfig, LocalConfig,
+};
 pub use detection::{check_ollama_silent, detect_ollama, DetectionError, OllamaInfo};
 pub use rag::RagEngine;
 pub use server::Server;
 
 // Provider exports
 pub use provider::{
-    grok_login, grok_logout, ChatRequest, ChatResponse, GrokProvider, Message, Provider,
-    ProviderError, Tool, ToolCall, ToolCallFunction, ToolFunction,
+    grok_logged_in, grok_login, grok_logout, grok_session_status, ChatRequest, ChatResponse,
+    GrokProvider, GrokSessionStatus, Message, Provider, ProviderError, Tool, ToolCall,
+    ToolCallFunction, ToolFunction, Usage,
 };
